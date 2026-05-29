@@ -1,0 +1,15 @@
+FROM registry.access.redhat.com/ubi8/ubi:8.10
+
+ARG GO_VERSION=1.24.0
+
+RUN dnf -y install curl tar gzip make ca-certificates && dnf clean all
+RUN curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" -o /tmp/go.tgz \
+    && tar -C /usr/local -xzf /tmp/go.tgz \
+    && rm -f /tmp/go.tgz
+
+ENV PATH="/usr/local/go/bin:${PATH}"
+WORKDIR /src
+
+COPY . .
+RUN make test
+RUN make build

@@ -1,0 +1,7 @@
+# Seed subset of Nmap nmap-service-probes SSH match rules.
+# Upstream format: https://nmap.org/book/vscan-fileformat.html
+match ssh m/^SSH-([\d.]+)-OpenSSH[_-]([\w.]+)\r?\n/i p/OpenSSH/ v/$2/ i/protocol $1/ cpe:/a:openbsd:openssh:$2/
+match ssh m/^SSH-([\d.]+)-OpenSSH[_-]([\w.]+)[ -]{1,2}Debian[ -_](.*ubuntu.*)\r?\n/i p/OpenSSH/ v/$2 Debian $3/ i/protocol $1/ o/Linux/ cpe:/a:openbsd:openssh:$2/
+match ssh m/^SSH-([\d.]+)-OpenSSH[_-]([\w.]+)[ -]{1,2}Debian[ -_]([^\r\n]+)\r?\n/i p/OpenSSH/ v/$2 Debian $3/ i/protocol $1/ o/Linux/ cpe:/a:openbsd:openssh:$2/
+match ssh m/^SSH-([\d.]+)-dropbear[_-]([^\r\n ]+)\r?\n/i p/Dropbear SSH/ v/$2/ i/protocol $1/ cpe:/a:dropbear_ssh_project:dropbear_ssh:$2/
+match ssh m/^SSH-([\d.]+)-libssh[_-]([^\r\n ]+)\r?\n/i p/libssh/ v/$2/ i/protocol $1/ cpe:/a:libssh:libssh:$2/

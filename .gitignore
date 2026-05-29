@@ -1,0 +1,9 @@
+/.cache/
+/sshmack
+/*.ndjson
+/*.json
+/*.txt
+!/docs/*.txt
+!/data/*.txt
+/dist/
+*.log
