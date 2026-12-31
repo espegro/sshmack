@@ -21,6 +21,7 @@ import (
 type Options struct {
 	Timeout         time.Duration
 	Concurrency     int
+	Pacer           *Pacer
 	Precheck        string
 	PrecheckTimeout time.Duration
 	Ping            bool
@@ -76,6 +77,9 @@ func Run(ctx context.Context, targets []target.Target, opts Options) []Result {
 		go func() {
 			defer wg.Done()
 			for t := range jobs {
+				if err := opts.Pacer.Wait(ctx); err != nil {
+					return
+				}
 				results <- probeOne(ctx, t, opts)
 			}
 		}()

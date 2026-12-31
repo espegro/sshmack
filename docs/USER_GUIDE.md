@@ -8,6 +8,7 @@ The scanner observes network responses; it cannot prove a host's operating syste
 
 - [Install and build](#install-and-build)
 - [A first fleet scan](#a-first-fleet-scan)
+- [Check multiple networks for PQ support](#check-multiple-networks-for-pq-support)
 - [Targets and scan settings](#targets-and-scan-settings)
 - [Output formats and filters](#output-formats-and-filters)
 - [Understand a result](#understand-a-result)
@@ -61,6 +62,36 @@ Keep snapshots unfiltered when possible. That preserves the broadest record of w
 
 **Command-line flags must precede positional targets or file arguments.** For example, use `sshmack scan --json host`, not `sshmack scan host --json`.
 
+
+## Check multiple networks for PQ support
+
+Supply multiple subnets as separate arguments. The following scans both networks, saves an unfiltered snapshot, and groups the results without scanning again:
+
+```sh
+./sshmack scan --json --rate 2 --concurrency 4 -o pq-scan.json \
+  192.168.10.0/24 192.168.20.0/24
+./sshmack fleet pq-scan.json
+```
+
+In the fleet report, `advertised` means a host advertised at least one hybrid PQ key exchange from the built-in recognition list; `none_recognized` means an SSH algorithm list was obtained but no recognized hybrid PQ KEX was found; and `unknown` means SSH algorithms were not obtained. `unknown` includes closed ports as well as other unsuccessful or incomplete probes. A successful host key probe can still have a separate `host_key_error`.
+
+The result describes **advertised key exchange**, not whether clients actually negotiate PQ, whether every PQ algorithm is recognized, or whether the host keys and implementation meet a particular compliance standard. Verify changes against your clients and policies.
+
+To display the hosts in the latter two groups from the saved snapshot, using optional `jq`:
+
+```sh
+./sshmack fleet --json pq-scan.json | jq '.pq[] | select(.status == "none_recognized" or .status == "unknown") | {status, count, targets}'
+```
+
+For a quick interactive view of only successfully probed SSH services with no recognized PQ hybrid KEX:
+
+```sh
+./sshmack scan --open-only --pq no --rate 2 --concurrency 4 \
+  192.168.10.0/24 192.168.20.0/24
+```
+
+That filtered command omits unknown results, so it is not a complete inventory. Avoid `--ping` if you need to include SSH services that may block ICMP. For longer lists, put each network on a separate line in a file and run `./sshmack scan --json -f networks.txt -o pq-scan.json`. Duplicate expanded host-and-port targets are scanned once.
+
 ## Targets and scan settings
 
 ### Target forms
@@ -70,6 +101,7 @@ Keep snapshots unfiltered when possible. That preserves the broadest record of w
 ./sshmack scan host.example:2222
 ./sshmack scan -p 2222 host.example
 ./sshmack scan 192.168.1.0/24
+./sshmack scan 192.168.10.0/24 192.168.20.0/24
 ./sshmack scan 192.168.1.10-192.168.1.50
 ./sshmack scan '[2001:db8::1]:22'
 ./sshmack scan -f targets.txt
@@ -91,9 +123,14 @@ IPv4 CIDRs and inclusive IPv4 ranges are expanded locally. For a CIDR with more 
 
 ```sh
 ./sshmack scan --timeout 3s --concurrency 64 192.168.1.0/24
+./sshmack scan --rate 1 --concurrency 1 192.168.1.0/24
 ```
 
 The defaults are a five-second per-target timeout and 32 concurrent scans. `--timeout` bounds the work on each target, including name resolution, connections, optional discovery, and SSH probing. Slow or filtered hosts may finish after faster hosts; results are emitted in completion order, not IP order.
+
+`--rate` limits the pace of **starting targets** across the scan, including any baseline targets. The value is targets per second and may be fractional: `--rate 0.5` starts at most about one target every two seconds. A value of `0` (the default) disables pacing. Supported positive values range from `0.001` to `1000000` targets per second. Time spent waiting for a start slot is not counted against the per-target `--timeout`.
+
+`--concurrency` limits simultaneous active target scans; `--rate` controls how frequently those scans start. For a conservative scan, combine a low rate with low concurrency, such as `--rate 1 --concurrency 1`. Pacing target starts does not strictly limit TCP connections, packets, or bandwidth: a target can involve multiple connections, an optional precheck, or ping discovery. Baselines are paced as target starts too. A nonzero rate is saved in snapshot `settings.rate_targets_per_second`.
 
 A TCP precheck is optional and disabled by default:
 

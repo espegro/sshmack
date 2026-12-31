@@ -46,7 +46,7 @@ func TestScanSnapshotRoundTrip(t *testing.T) {
 		}
 	}()
 	path := filepath.Join(t.TempDir(), "scan.json")
-	if err := runScan([]string{"--json", "--no-precheck", "--quiet", "--profile", "nist", "--as-of", "2028-01-01", "--findings-only", "--os", "ubuntu", "--pq", "yes", "-o", path, listener.Addr().String()}); err != nil {
+	if err := runScan([]string{"--json", "--no-precheck", "--quiet", "--rate", "0.5", "--profile", "nist", "--as-of", "2028-01-01", "--findings-only", "--os", "ubuntu", "--pq", "yes", "-o", path, listener.Addr().String()}); err != nil {
 		t.Fatal(err)
 	}
 	<-done
@@ -65,6 +65,9 @@ func TestScanSnapshotRoundTrip(t *testing.T) {
 	}
 	if len(snapshot.OutputFilters) != 3 {
 		t.Fatalf("missing report filters: %v", snapshot.OutputFilters)
+	}
+	if snapshot.Settings.RateTargetsPerSecond != 0.5 {
+		t.Fatalf("unexpected rate: %v", snapshot.Settings.RateTargetsPerSecond)
 	}
 	if candidates := snapshot.Hosts[0].Software.OSCandidates; len(candidates) != 1 || candidates[0].OS != "Ubuntu 24.04 Noble Numbat" {
 		t.Fatalf("unexpected OS candidates: %+v", candidates)

@@ -2,7 +2,7 @@
 
 `sshmack` inventories public SSH negotiation data without credentials. It builds as one Go binary, supports optional JSON assessment profiles and compares saved scans. OS identification is a best guess based on the self-reported SSH banner, not proof of the OS or patch level.
 
-For a step-by-step introduction, complete command examples, profile configuration, output fields, and troubleshooting, see the [user guide](docs/USER_GUIDE.md).
+For a step-by-step introduction, complete command examples, profile configuration, output fields, and troubleshooting, see the [user guide](docs/USER_GUIDE.md), including [checking multiple networks for PQ support](docs/USER_GUIDE.md#check-multiple-networks-for-pq-support).
 
 ## Build and test
 
@@ -28,12 +28,15 @@ Flags must precede positional targets.
 ./sshmack scan --json --config examples/profiles.json --profile site example.com
 ./sshmack scan --ndjson -f targets.txt
 ./sshmack scan --ping --ping-timeout 500ms 192.168.1.0/24
+./sshmack scan --rate 1 --concurrency 1 192.168.1.0/24
+./sshmack scan --json --rate 2 --concurrency 4 -o pq-scan.json 192.168.10.0/24 192.168.20.0/24
+./sshmack fleet pq-scan.json
 ./sshmack scan --findings-only --min-level review 192.168.1.0/24
 ./sshmack scan --open-only --os ubuntu --pq no 192.168.1.0/24
 ./sshmack scan --errors-only 192.168.1.0/24
 ```
 
-Targets can be hosts, `host:port`, IPv4 CIDRs or IPv4 ranges. Target files contain one target per line; empty lines and lines beginning with `#` are ignored. Expansion is limited to 65,536 targets. `--timeout`, `--concurrency`, `--precheck` and `--precheck-timeout` control scanning. `--timeout` bounds each target as a whole, including name resolution, TCP connections and the SSH handshake. TCP precheck is disabled by default to avoid an extra connection. Existing output files are protected unless `--force` is specified. Newly created files have mode 0600.
+Targets can be hosts, `host:port`, IPv4 CIDRs or IPv4 ranges. Target files contain one target per line; empty lines and lines beginning with `#` are ignored. Expansion is limited to 65,536 targets. `--timeout`, `--concurrency`, `--rate`, `--precheck` and `--precheck-timeout` control scanning. `--rate` paces target starts per second, defaults to unlimited, and does not cap individual packets or TCP connections. `--timeout` bounds each target as a whole, including name resolution, TCP connections and the SSH handshake. TCP precheck is disabled by default to avoid an extra connection. Existing output files are protected unless `--force` is specified. Newly created files have mode 0600.
 
 JSON output is a versioned snapshot with scan settings, timestamps, assessment date, full profile definition and per-host observations and findings. The profile definition records precisely which rules were used. NDJSON writes individual host records as they complete; it is not a snapshot accepted by `diff`. The current scanner still retains results in memory, so NDJSON does not yet provide constant-memory scanning. Progress is written to stderr. `--json` must be specified when saving a snapshot for comparison. Use `sshmack scan --help` for all flags.
 

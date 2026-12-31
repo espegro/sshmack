@@ -34,6 +34,22 @@ func TestExpandCIDR(t *testing.T) {
 	}
 }
 
+func TestExpandMultipleNetworksDeduplicatesTargets(t *testing.T) {
+	got, err := Expand([]string{"192.0.2.0/30", "192.0.2.4/30", "192.0.2.1"}, 22)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"192.0.2.1:22", "192.0.2.2:22", "192.0.2.5:22", "192.0.2.6:22"}
+	if len(got) != len(want) {
+		t.Fatalf("got %d targets, want %d: %v", len(got), len(want), got)
+	}
+	for i, target := range got {
+		if target.String() != want[i] {
+			t.Errorf("target[%d] = %q, want %q", i, target.String(), want[i])
+		}
+	}
+}
+
 func TestExpandRange(t *testing.T) {
 	got, err := Expand([]string{"192.0.2.10-192.0.2.12"}, 2222)
 	if err != nil {

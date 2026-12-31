@@ -22,12 +22,13 @@ type Host struct {
 	PQKex        []string               `json:"advertised_pq_hybrid_kex,omitempty"`
 }
 type Settings struct {
-	Ping            bool   `json:"ping"`
-	PingTimeout     string `json:"ping_timeout,omitempty"`
-	Timeout         string `json:"timeout"`
-	Precheck        string `json:"precheck"`
-	PrecheckTimeout string `json:"precheck_timeout"`
-	Concurrency     int    `json:"concurrency"`
+	Ping                 bool    `json:"ping"`
+	PingTimeout          string  `json:"ping_timeout,omitempty"`
+	Timeout              string  `json:"timeout"`
+	Precheck             string  `json:"precheck"`
+	PrecheckTimeout      string  `json:"precheck_timeout"`
+	Concurrency          int     `json:"concurrency"`
+	RateTargetsPerSecond float64 `json:"rate_targets_per_second,omitempty"`
 }
 
 type Report struct {

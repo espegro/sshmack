@@ -23,7 +23,7 @@ import (
 )
 
 var (
-	version = "2.0.0"
+	version = "2.1.0"
 	commit  = "unknown"
 	date    = "unknown"
 )
@@ -96,6 +96,7 @@ func runScan(args []string) error {
 	var timeout time.Duration
 	var precheckTimeout time.Duration
 	var concurrency int
+	var rate float64
 
 	fs.StringVar(&profileName, "profile", "balanced", "assessment profile")
 	fs.StringVar(&configFile, "config", "", "JSON profile configuration")
@@ -130,6 +131,7 @@ func runScan(args []string) error {
 	fs.DurationVar(&timeout, "timeout", 5*time.Second, "per-target timeout")
 	fs.DurationVar(&precheckTimeout, "precheck-timeout", 750*time.Millisecond, "TCP precheck timeout")
 	fs.IntVar(&concurrency, "concurrency", 32, "parallel scans")
+	fs.Float64Var(&rate, "rate", 0, "maximum target starts per second (0: unlimited)")
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return nil
@@ -146,6 +148,10 @@ func runScan(args []string) error {
 	}
 	if timeout <= 0 || precheckTimeout <= 0 || pingTimeout <= 0 || concurrency <= 0 {
 		return fmt.Errorf("timeouts and concurrency must be positive")
+	}
+	pacer, err := scan.NewPacer(rate)
+	if err != nil {
+		return err
 	}
 	if ping {
 		if err := discovery.CheckSupport(); err != nil {
@@ -215,7 +221,7 @@ func runScan(args []string) error {
 	if !enablePrecheck || noPrecheck {
 		precheck = "none"
 	}
-	opts := scan.Options{Timeout: timeout, Concurrency: concurrency, Precheck: precheck, PrecheckTimeout: precheckTimeout, Ping: ping, PingTimeout: pingTimeout}
+	opts := scan.Options{Timeout: timeout, Concurrency: concurrency, Precheck: precheck, PrecheckTimeout: precheckTimeout, Ping: ping, PingTimeout: pingTimeout, Pacer: pacer}
 	if len(baselineList) > 0 {
 		baselineTargets, err := target.Expand(baselineList, port)
 		if err != nil {
@@ -230,6 +236,9 @@ func runScan(args []string) error {
 			baselineAddress := baselineTarget.String()
 			if !quiet {
 				fmt.Fprintf(os.Stderr, "Scanning baseline %s\n", baselineAddress)
+			}
+			if err := pacer.Wait(ctx); err != nil {
+				return fmt.Errorf("baseline pacing: %w", err)
 			}
 			baseline, err := sshprobe.Probe(ctx, baselineAddress, timeout)
 			if err != nil {
@@ -247,6 +256,9 @@ func runScan(args []string) error {
 	}
 	if !quiet {
 		fmt.Fprintf(os.Stderr, "Scanning %d target(s) with timeout %s and concurrency %d\n", len(targets), timeout, concurrency)
+		if rate > 0 {
+			fmt.Fprintf(os.Stderr, "Target start rate: %g per second\n", rate)
+		}
 		if precheck == "none" {
 			fmt.Fprintln(os.Stderr, "TCP precheck is disabled.")
 		} else {
@@ -311,7 +323,7 @@ func runScan(args []string) error {
 			}
 		}
 		shown = len(hosts)
-		snapshot := report.Report{SchemaVersion: report.Version, StartedAt: startedAt, CompletedAt: time.Now().UTC(), Profile: profileName, ProfileDefinition: selectedProfile, EvaluationDate: evaluationDate, Hosts: hosts, OutputFilters: filters.names(), Settings: report.Settings{Timeout: timeout.String(), Precheck: precheck, PrecheckTimeout: precheckTimeout.String(), Concurrency: concurrency, Ping: ping, PingTimeout: pingTimeout.String()}}
+		snapshot := report.Report{SchemaVersion: report.Version, StartedAt: startedAt, CompletedAt: time.Now().UTC(), Profile: profileName, ProfileDefinition: selectedProfile, EvaluationDate: evaluationDate, Hosts: hosts, OutputFilters: filters.names(), Settings: report.Settings{Timeout: timeout.String(), Precheck: precheck, PrecheckTimeout: precheckTimeout.String(), Concurrency: concurrency, Ping: ping, PingTimeout: pingTimeout.String(), RateTargetsPerSecond: rate}}
 		enc := json.NewEncoder(out)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(snapshot); err != nil {
@@ -529,6 +541,7 @@ Options:
   --timeout           per-target timeout, for example 5s
   --precheck-timeout  TCP precheck timeout, for example 750ms
   --concurrency       parallel scans
+  --rate              maximum target starts per second (0: unlimited)
   --ping              scan SSH only on hosts responding to IPv4 ICMP echo (Linux)
   --ping-timeout      ICMP echo timeout
   --precheck          enable TCP reachability precheck
