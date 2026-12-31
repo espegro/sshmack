@@ -14,7 +14,7 @@ This document describes the manual release process for `sshmack`.
 Set the release version through `make`:
 
 ```bash
-make build VERSION=1.0.0
+make build VERSION=2.0.0
 ./sshmack version
 ```
 
@@ -24,8 +24,10 @@ The build embeds version, commit, and build date through linker flags.
 
 ```bash
 mkdir -p dist
-make build VERSION=1.0.0 BIN=dist/sshmack-linux-amd64
-sha256sum dist/sshmack-linux-amd64 > dist/sshmack-linux-amd64.sha256
+make build VERSION=2.0.0 BIN=dist/sshmack-linux-amd64
+(cd dist && sha256sum sshmack-linux-amd64 > sshmack-linux-amd64.sha256)
+cp NOTICE.md dist/NOTICE.md
+cp internal/bannerdb/data/ssh-default-banners/LICENSE dist/ssh-default-banners-LICENSE.txt
 ```
 
 The binary is built with `CGO_ENABLED=0`, so it is suitable for RHEL8-compatible Linux systems when built for `linux/amd64`.
@@ -33,13 +35,15 @@ The binary is built with `CGO_ENABLED=0`, so it is suitable for RHEL8-compatible
 ## Create GitHub Release
 
 ```bash
-git tag -a v1.0.0 -m "sshmack v1.0.0"
-git push origin v1.0.0
-gh release create v1.0.0 \
+git tag -a v2.0.0 -m "sshmack v2.0.0"
+git push origin v2.0.0
+gh release create v2.0.0 \
   dist/sshmack-linux-amd64 \
   dist/sshmack-linux-amd64.sha256 \
-  --title "sshmack v1.0.0" \
-  --notes-file docs/releases/v1.0.0.md
+  dist/NOTICE.md \
+  dist/ssh-default-banners-LICENSE.txt \
+  --title "sshmack v2.0.0" \
+  --notes-file docs/releases/v2.0.0.md
 ```
 
 ## Post-Release Checks
