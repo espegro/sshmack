@@ -20,7 +20,8 @@ type HostKey struct {
 }
 
 type Result struct {
-	Banner     string     `json:"banner"`
-	Algorithms Algorithms `json:"algorithms"`
-	HostKeys   []HostKey  `json:"host_keys,omitempty"`
+	Banner       string     `json:"banner"`
+	Algorithms   Algorithms `json:"algorithms"`
+	HostKeys     []HostKey  `json:"host_keys,omitempty"`
+	HostKeyError string     `json:"host_key_error,omitempty"`
 }

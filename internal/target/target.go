@@ -14,6 +14,8 @@ type Target struct {
 	Port int    `json:"port"`
 }
 
+const maxExpandedTargets = 65536
+
 func (t Target) String() string {
 	return net.JoinHostPort(t.Host, strconv.Itoa(t.Port))
 }
@@ -52,6 +54,9 @@ func Expand(specs []string, defaultPort int) ([]Target, error) {
 			}
 			seen[key] = true
 			out = append(out, item)
+			if len(out) > maxExpandedTargets {
+				return nil, fmt.Errorf("target expansion exceeds %d addresses", maxExpandedTargets)
+			}
 		}
 	}
 	return out, nil
@@ -122,6 +127,10 @@ func expandCIDR(spec string, port int) ([]Target, error) {
 	if ip == nil {
 		return nil, fmt.Errorf("only IPv4 CIDR expansion is supported: %s", spec)
 	}
+	ones, bits := network.Mask.Size()
+	if bits-ones > 16 {
+		return nil, fmt.Errorf("CIDR expansion exceeds %d addresses: %s", maxExpandedTargets, spec)
+	}
 
 	var out []Target
 	for current := ip.Mask(network.Mask); network.Contains(current); current = nextIPv4(current) {
@@ -147,10 +156,16 @@ func expandRange(spec string, port int) ([]Target, bool, error) {
 	if ipv4ToUint(start) > ipv4ToUint(end) {
 		return nil, true, fmt.Errorf("range start is after end: %s", spec)
 	}
+	if uint64(ipv4ToUint(end))-uint64(ipv4ToUint(start))+1 > maxExpandedTargets {
+		return nil, true, fmt.Errorf("range expansion exceeds %d addresses: %s", maxExpandedTargets, spec)
+	}
 	var out []Target
 	for current := append(net.IP(nil), start...); ipv4ToUint(current) <= ipv4ToUint(end); current = nextIPv4(current) {
 		cp := append(net.IP(nil), current...)
 		out = append(out, Target{Host: cp.String(), Port: port})
+		if ipv4ToUint(current) == ipv4ToUint(end) {
+			break
+		}
 	}
 	return out, true, nil
 }

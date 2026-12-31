@@ -12,6 +12,7 @@ import (
 	"sshmack/internal/advice"
 	"sshmack/internal/bannerdb"
 	"sshmack/internal/compliance"
+	"sshmack/internal/discovery"
 	"sshmack/internal/hassh"
 	"sshmack/internal/sshprobe"
 	"sshmack/internal/target"
@@ -22,6 +23,9 @@ type Options struct {
 	Concurrency     int
 	Precheck        string
 	PrecheckTimeout time.Duration
+	Ping            bool
+	PingTimeout     time.Duration
+	pingProbe       func(context.Context, string, time.Duration) (bool, error)
 	Policy          advice.Policy
 	Baselines       []compliance.Baseline
 	OnPhase         func(target string, phase string)
@@ -30,16 +34,17 @@ type Options struct {
 }
 
 type Result struct {
-	Target     string                 `json:"target"`
-	Status     string                 `json:"status"`
-	Banner     string                 `json:"banner,omitempty"`
-	Software   bannerdb.Guess         `json:"software"`
-	HASSH      hassh.Fingerprint      `json:"hassh_server"`
-	Algorithms sshprobe.Algorithms    `json:"algorithms"`
-	HostKeys   []sshprobe.HostKey     `json:"host_keys,omitempty"`
-	Advice     []advice.Finding       `json:"advice,omitempty"`
-	Compliance *compliance.Comparison `json:"compliance,omitempty"`
-	Error      string                 `json:"error,omitempty"`
+	Target       string                 `json:"target"`
+	Status       string                 `json:"status"`
+	Banner       string                 `json:"banner,omitempty"`
+	Software     bannerdb.Guess         `json:"software"`
+	HASSH        hassh.Fingerprint      `json:"hassh_server"`
+	Algorithms   sshprobe.Algorithms    `json:"algorithms"`
+	HostKeys     []sshprobe.HostKey     `json:"host_keys,omitempty"`
+	HostKeyError string                 `json:"host_key_error,omitempty"`
+	Advice       []advice.Finding       `json:"advice,omitempty"`
+	Compliance   *compliance.Comparison `json:"compliance,omitempty"`
+	Error        string                 `json:"error,omitempty"`
 }
 
 func Run(ctx context.Context, targets []target.Target, opts Options) []Result {
@@ -54,6 +59,9 @@ func Run(ctx context.Context, targets []target.Target, opts Options) []Result {
 	}
 	if opts.PrecheckTimeout <= 0 {
 		opts.PrecheckTimeout = minDuration(opts.Timeout, 750*time.Millisecond)
+	}
+	if opts.PingTimeout <= 0 {
+		opts.PingTimeout = minDuration(opts.Timeout, time.Second)
 	}
 	if opts.Policy == "" {
 		opts.Policy = advice.PolicyBalanced
@@ -103,8 +111,28 @@ func Run(ctx context.Context, targets []target.Target, opts Options) []Result {
 }
 
 func probeOne(ctx context.Context, t target.Target, opts Options) Result {
+	ctx, cancel := context.WithTimeout(ctx, opts.Timeout)
+	defer cancel()
 	address := t.String()
 	result := Result{Target: address, Status: "unknown"}
+	if opts.Ping {
+		reportPhase(opts, address, "icmp")
+		ping := opts.pingProbe
+		if ping == nil {
+			ping = discovery.Ping
+		}
+		replied, err := ping(ctx, t.Host, opts.PingTimeout)
+		if err != nil {
+			result.Status = "icmp-error"
+			result.Error = "ICMP discovery failed: " + err.Error()
+			return result
+		}
+		if !replied {
+			result.Status = "icmp-no-reply"
+			result.Error = "no ICMP echo reply; SSH was not checked and the host may still be reachable"
+			return result
+		}
+	}
 	if opts.Precheck == "tcp" {
 		reportPhase(opts, address, "precheck")
 		if err := reachable(ctx, address, opts.PrecheckTimeout); err != nil {
@@ -116,6 +144,10 @@ func probeOne(ctx context.Context, t target.Target, opts Options) Result {
 	probe, err := sshprobe.ProbeWithProgress(ctx, address, opts.Timeout, func(phase string) {
 		reportPhase(opts, address, phase)
 	})
+	result.Banner = probe.Banner
+	if probe.Banner != "" {
+		result.Software = bannerdb.Match(probe.Banner)
+	}
 	if err != nil {
 		result.Status = classifyProbeError(err)
 		result.Error = err.Error()
@@ -127,6 +159,7 @@ func probeOne(ctx context.Context, t target.Target, opts Options) Result {
 	result.Algorithms = probe.Algorithms
 	result.HASSH = hassh.Server(probe.Algorithms)
 	result.HostKeys = probe.HostKeys
+	result.HostKeyError = probe.HostKeyError
 	result.Advice = advice.EvaluateWithPolicy(probe.Algorithms, opts.Policy)
 	if len(opts.Baselines) > 0 {
 		c := compliance.CompareAny(opts.Baselines, probe.Algorithms)
@@ -154,7 +187,7 @@ func reachable(ctx context.Context, address string, timeout time.Duration) error
 }
 
 func classifyProbeError(err error) string {
-	if errors.Is(err, os.ErrDeadlineExceeded) {
+	if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
 		return "timeout"
 	}
 	var netErr net.Error
@@ -175,7 +208,7 @@ func classifyProbeError(err error) string {
 }
 
 func classifyDialError(err error) string {
-	if errors.Is(err, os.ErrDeadlineExceeded) {
+	if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
 		return "filtered"
 	}
 	var netErr net.Error

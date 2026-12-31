@@ -49,3 +49,15 @@ func TestExpandRange(t *testing.T) {
 		}
 	}
 }
+
+func TestRangeAtIPv4Maximum(t *testing.T) {
+	got, err := Expand([]string{"255.255.255.254-255.255.255.255"}, 22)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("got %v, %v", got, err)
+	}
+}
+func TestRejectExcessiveExpansion(t *testing.T) {
+	if _, err := Expand([]string{"10.0.0.0/8"}, 22); err == nil {
+		t.Fatal("expected expansion limit error")
+	}
+}

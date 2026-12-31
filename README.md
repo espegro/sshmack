@@ -1,117 +1,78 @@
 # sshmack
 
-`sshmack` is a single-binary SSH inspection and compliance scanner. It scans SSH services, enumerates negotiated algorithm support, records host key fingerprints, calculates a HASSH server fingerprint, and identifies server software from SSH banners using an embedded Nmap service-probe snapshot.
+`sshmack` inventories public SSH negotiation data without credentials. It builds as one Go binary, supports optional JSON assessment profiles and compares saved scans. OS identification is a best guess based on the self-reported SSH banner, not proof of the OS or patch level.
 
-## Features
+For a step-by-step introduction, complete command examples, profile configuration, output fields, and troubleshooting, see the [user guide](docs/USER_GUIDE.md).
 
-- Scan a single host, `host:port`, IPv4 CIDR, IPv4 range, or a target list file.
-- Run scans concurrently with configurable timeouts and TCP precheck.
-- Enumerate SSH KEX, host key, cipher, MAC, and compression algorithms.
-- Calculate OpenSSH-style SHA256 and legacy MD5 host key fingerprints.
-- Calculate HASSH server fingerprints.
-- Match SSH banners against an embedded Nmap-derived snapshot.
-- Compare hosts against one or more known-good baselines.
-- Emit human output, JSON, or streaming NDJSON.
-- Build as one static Linux binary with `CGO_ENABLED=0`.
+## Build and test
 
-## Build
-
-```bash
-make build
+```sh
+go build -o sshmack ./cmd/sshmack
+go test ./...
 ```
 
-The default build regenerates `internal/bannerdb/nmap_snapshot.go` from the vendored Nmap probe database in `data/nmap-service-probes`, then builds `./sshmack`.
+Some tests start local TCP listeners. No external network is required.
 
-Useful targets:
+## Scan and compare
 
-```bash
-make test
-make build
-make clean
+Flags must precede positional targets.
+
+```sh
+./sshmack scan --json -o first.json 192.168.1.0/24
+./sshmack scan --json -o second.json 192.168.1.0/24
+./sshmack diff first.json second.json
+./sshmack fleet first.json
+./sshmack fleet --json first.json > fleet.json
+./sshmack diff --json first.json second.json
+./sshmack scan --json --profile nist --as-of 2028-01-01 example.com
+./sshmack scan --json --config examples/profiles.json --profile site example.com
+./sshmack scan --ndjson -f targets.txt
+./sshmack scan --ping --ping-timeout 500ms 192.168.1.0/24
+./sshmack scan --findings-only --min-level review 192.168.1.0/24
+./sshmack scan --open-only --os ubuntu --pq no 192.168.1.0/24
+./sshmack scan --errors-only 192.168.1.0/24
 ```
 
-To rebuild the embedded banner snapshot from another Nmap probe file:
+Targets can be hosts, `host:port`, IPv4 CIDRs or IPv4 ranges. Target files contain one target per line; empty lines and lines beginning with `#` are ignored. Expansion is limited to 65,536 targets. `--timeout`, `--concurrency`, `--precheck` and `--precheck-timeout` control scanning. `--timeout` bounds each target as a whole, including name resolution, TCP connections and the SSH handshake. TCP precheck is disabled by default to avoid an extra connection. Existing output files are protected unless `--force` is specified. Newly created files have mode 0600.
 
-```bash
-make bannerdb BANNERDB_SOURCE=/path/to/nmap-service-probes
-make bannerdb BANNERDB_SOURCE=https://raw.githubusercontent.com/nmap/nmap/master/nmap-service-probes
-```
+JSON output is a versioned snapshot with scan settings, timestamps, assessment date, full profile definition and per-host observations and findings. The profile definition records precisely which rules were used. NDJSON writes individual host records as they complete; it is not a snapshot accepted by `diff`. The current scanner still retains results in memory, so NDJSON does not yet provide constant-memory scanning. Progress is written to stderr. `--json` must be specified when saving a snapshot for comparison. Use `sshmack scan --help` for all flags.
 
-## Quick Start
+`diff` reports added and absent targets, status, banner, algorithms, selected host keys and findings. A host absent from the later scan is not necessarily removed from the network. A host key unavailable in one scan is reported as unknown rather than removed. Host key observations depend on successful negotiation and on which key the server selected.
 
-```bash
-./sshmack scan example.com
-./sshmack scan example.com:2222
-./sshmack scan 192.168.1.0/24
-./sshmack scan 192.168.1.10-192.168.1.50
-./sshmack scan -f targets.txt
-```
+## Fleet report
 
-For local network scans, start with shorter timeouts and higher concurrency:
+`sshmack fleet scan.json` summarizes a saved JSON snapshot offline. It groups findings and unclassified advertised names by algorithm and affected hosts, shows status counts and hosts that could not be assessed, and groups advertised PQ hybrid key exchange as `advertised`, `none_recognized` or `unknown`. `none_recognized` is not proof that all PQ support is absent. Host key collection errors are shown separately. Use `--min-level info` to include informational findings, and `--json` for a machine-readable fleet report.
 
-```bash
-./sshmack scan --timeout 1s --precheck-timeout 250ms --concurrency 128 192.168.1.0/24
-```
+The report uses the findings and profile definition saved in the snapshot; it does not reevaluate old observations with the current profile. If the snapshot was filtered, a warning states that counts cover only hosts in that report. Save an unfiltered scan for an accurate view of the scanned fleet.
 
-## Output
+## Output and filters
 
-Progress and summaries are written to `stderr`. Results are written to `stdout`, or to a file with `-o`.
+The default human output is one line per target, showing status, possible OS, finding counts and recognized advertised PQ key exchange. Use `--details` for the full human-readable output. Output goes to stdout unless `-o` is provided; progress, warnings and the summary go to stderr. The summary counts the entire scan even when output is filtered, and reports how many hosts were shown. `--quiet` suppresses progress and the summary.
 
-```bash
-./sshmack scan -o results.txt 192.168.1.0/24
-./sshmack scan --json -o results.json 192.168.1.0/24
-./sshmack scan --ndjson -o results.ndjson 192.168.1.0/24
-./sshmack scan --open-only --ndjson -o open.ndjson 192.168.1.0/24
-```
+Filters combine with AND and apply consistently to human, JSON and NDJSON output:
 
-Use `--ndjson` for large scans because each target result is streamed as one JSON object per line. Existing output files are not overwritten unless `--force` is supplied.
+- `--open-only`: show SSH targets with an algorithm observation.
+- `--findings-only`: show hosts with findings at or above `--min-level` (`info`, `review`, or `remove`; default `review`). The level selects hosts and does not remove lower-severity findings from their records.
+- `--errors-only`: show incomplete scans and host key errors; closed TCP ports are excluded.
+- `--os ubuntu`: case-insensitive substring match against the guessed OS and any OS candidates.
+- `--pq yes|no|unknown`: select hosts with recognized advertised PQ hybrid KEX, hosts with a successful SSH observation but no recognized PQ hybrid KEX, or hosts whose SSH algorithms could not be observed. `no` is not proof that the host lacks all PQ support.
 
-## Baseline Compliance
+Filtered snapshots record their output filters. When comparing them, `diff` reports a missing host as absent from the report rather than concluding that it was absent from the scan. Snapshots produced by earlier versions might not record whether they were filtered. For the most complete historical comparison, save unfiltered snapshots and filter a separate scan's output. Exit flags evaluate all scanned hosts, not only displayed results.
 
-Compare a network against one known-good host:
+## Optional ping discovery
 
-```bash
-./sshmack scan --baseline rhel9.example --mismatch-only --ndjson -o mismatches.ndjson 10.0.0.0/24
-```
+On Linux, `--ping` sends an IPv4 ICMP echo before SSH probing. Hosts that do not reply are recorded as `icmp-no-reply`, and SSH is not checked for them. **No reply does not mean the host is down**: firewalls and servers may block ICMP. `icmp-error` indicates a discovery error. Both statuses are included in output and count as errors with `--fail-on-errors`. For a complete SSH inventory, scan without `--ping`.
 
-Multiple baselines are supported for approved platform variants:
+The implementation uses Linux ICMP datagram sockets, not an external `ping` executable. The operating system must permit the process to create ping sockets; if it does not, the command stops with an error before scanning. Discovery currently supports IPv4 only. For a hostname with multiple IPv4 addresses, it checks the first resolved address, which may differ from the address used by the subsequent SSH connection. The ping timeout is included in the overall per-target `--timeout`.
 
-```bash
-./sshmack scan \
-  --baseline rhel8.example \
-  --baseline rhel9.example \
-  --baseline rhel10.example \
-  --mismatch-only \
-  --ndjson \
-  -o mismatches.ndjson \
-  10.0.0.0/24
-```
+## Profiles
 
-A host is compliant if its SSH algorithm lists match any baseline exactly, including order.
+The built-in `balanced` profile contains practical legacy-algorithm checks and recognizes selected common algorithm and extension names. Its coverage remains incomplete. The `nist` profile contains selected, dated transition indicators based on the [NIST transition timeline](https://csrc.nist.gov/projects/crypto-transitions/timelines). Neither profile is an exhaustive security audit or a certification of NIST or FIPS compliance. A missing finding does not imply that an algorithm is approved or safe. The JSON `unclassified` list shows advertised names with no rule in the chosen profile; protocol extension names can also appear in this list.
 
-## Policies and Exit Codes
+Optional JSON configuration supplies a `profiles` object mapping names to descriptions and rules; see [examples/profiles.json](examples/profiles.json). A configured name replaces the built-in profile of the same name. Rules match an exact algorithm in category `kex`, `hostkey`, `cipher`, `mac`, or `compression`; levels are `recognized`, `info`, `review`, or `remove`. `recognized` marks a name as reviewed by the profile without producing a finding; it does not by itself guarantee security or compliance. Optional `from` and `until` dates are inclusive. The evaluation date defaults to the current UTC date. Profiles are evaluated against advertised algorithms, not a proven negotiated configuration. The NIST rules reflect the cited timeline and should not be treated as historical NIST policy when evaluating earlier dates.
 
-Advice policies:
+## PQ and incomplete results
 
-```bash
-./sshmack scan --policy balanced example.com
-./sshmack scan --policy modern example.com
-./sshmack scan --policy legacy example.com
-```
+Recognized advertised hybrid PQ key exchanges appear in `advertised_pq_hybrid_kex`. Advertisement alone does not establish successful negotiation. The SSH library supports `mlkem768x25519-sha256` for host key collection; other algorithms depend on library support. If the server disconnects early, the banner and error are retained. A failed host key handshake is reported in `host_key_error`. Only the host key selected during the handshake is collected.
 
-Automation flags:
-
-```bash
-./sshmack scan --fail-on-findings --fail-on-errors --json example.com
-```
-
-- `--fail-on-findings` exits `2` when remove-level findings are present.
-- `--fail-on-errors` exits `3` when any target has a scan error.
-
-## Documentation
-
-See [docs/USER_GUIDE.md](docs/USER_GUIDE.md) for detailed usage, output fields, compliance workflow, RHEL8 build notes, and operational guidance.
-
-## Data Notice
-
-The embedded banner snapshot is generated from Nmap service-probe data. See [NOTICE.md](NOTICE.md) and the upstream Nmap license terms before redistributing modified versions of this project.
+Banner recognition uses the embedded Nmap-derived snapshot, local patterns, and a pinned copy of the ssh-default-banners sample tables; see [NOTICE.md](NOTICE.md). JSON `software.os_candidates` records possible OS releases and whether the match is an exact banner or a less specific package build. Multiple OS releases can share a banner. Both exact and package-build matches are guesses: banner databases can be incomplete or stale, and package markers can be misleading.

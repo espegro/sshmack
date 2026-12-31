@@ -12,14 +12,18 @@ import (
 	"time"
 
 	"sshmack/internal/advice"
+	"sshmack/internal/bannerdb"
 	"sshmack/internal/compliance"
+	"sshmack/internal/discovery"
+	"sshmack/internal/profile"
+	"sshmack/internal/report"
 	"sshmack/internal/scan"
 	"sshmack/internal/sshprobe"
 	"sshmack/internal/target"
 )
 
 var (
-	version = "1.0.0"
+	version = "2.0.0-dev"
 	commit  = "unknown"
 	date    = "unknown"
 )
@@ -51,6 +55,10 @@ func run(args []string) error {
 	switch args[0] {
 	case "scan":
 		return runScan(args[1:])
+	case "diff":
+		return runDiff(args[1:])
+	case "fleet":
+		return runFleet(args[1:])
 	case "version", "--version", "-version":
 		fmt.Printf("sshmack %s %s/%s commit=%s date=%s\n", version, runtime.GOOS, runtime.GOARCH, commit, date)
 		return nil
@@ -66,6 +74,8 @@ func runScan(args []string) error {
 	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 
+	startedAt := time.Now().UTC()
+	var profileName, configFile, evaluationDate string
 	var listFile string
 	var outputFile string
 	var port int
@@ -73,18 +83,23 @@ func runScan(args []string) error {
 	var ndjsonOut bool
 	var quiet bool
 	var noPrecheck bool
+	var enablePrecheck bool
+	var ping bool
+	var pingTimeout time.Duration
 	var verbose bool
-	var openOnly bool
+	var filters outputFilters
+	var details bool
 	var force bool
 	var failOnFindings bool
 	var failOnErrors bool
-	var policyName string
 	var baselineSpecs multiFlag
-	var mismatchOnly bool
 	var timeout time.Duration
 	var precheckTimeout time.Duration
 	var concurrency int
 
+	fs.StringVar(&profileName, "profile", "balanced", "assessment profile")
+	fs.StringVar(&configFile, "config", "", "JSON profile configuration")
+	fs.StringVar(&evaluationDate, "as-of", time.Now().UTC().Format("2006-01-02"), "assessment date (YYYY-MM-DD)")
 	fs.StringVar(&listFile, "f", "", "read targets from file")
 	fs.StringVar(&listFile, "file", "", "read targets from file")
 	fs.StringVar(&outputFile, "o", "", "write scan results to file")
@@ -96,13 +111,21 @@ func runScan(args []string) error {
 	fs.BoolVar(&quiet, "quiet", false, "disable progress output")
 	fs.BoolVar(&verbose, "v", false, "show per-target scan phases")
 	fs.BoolVar(&verbose, "verbose", false, "show per-target scan phases")
-	fs.BoolVar(&openOnly, "open-only", false, "write only open targets to result output")
-	fs.BoolVar(&mismatchOnly, "mismatch-only", false, "write only targets that do not match the baseline")
+	fs.BoolVar(&filters.OpenOnly, "open-only", false, "write only SSH targets with complete algorithm observations")
+	fs.BoolVar(&filters.FindingsOnly, "findings-only", false, "show only hosts with findings at or above --min-level")
+	fs.StringVar(&filters.MinLevel, "min-level", "review", "minimum finding level for --findings-only: info, review, remove")
+	fs.BoolVar(&filters.ErrorsOnly, "errors-only", false, "show incomplete scans and host key errors; excludes closed ports")
+	fs.StringVar(&filters.OS, "os", "", "match possible OS name (case-insensitive substring)")
+	fs.StringVar(&filters.PQ, "pq", "all", "filter recognized advertised PQ KEX: all, yes, no, unknown")
+	fs.BoolVar(&details, "details", false, "show detailed human output")
+	fs.BoolVar(&filters.MismatchOnly, "mismatch-only", false, "write only targets that do not match the baseline")
 	fs.BoolVar(&force, "force", false, "overwrite output file if it exists")
 	fs.BoolVar(&failOnFindings, "fail-on-findings", false, "exit 2 when remove-level findings are found")
 	fs.BoolVar(&failOnErrors, "fail-on-errors", false, "exit 3 when scan errors are found")
+	fs.BoolVar(&ping, "ping", false, "skip SSH probing for targets that do not answer IPv4 ICMP echo (Linux only)")
+	fs.DurationVar(&pingTimeout, "ping-timeout", time.Second, "ICMP echo timeout")
 	fs.BoolVar(&noPrecheck, "no-precheck", false, "disable TCP reachability precheck")
-	fs.StringVar(&policyName, "policy", string(advice.PolicyBalanced), "advice policy: balanced, modern, or legacy")
+	fs.BoolVar(&enablePrecheck, "precheck", false, "enable TCP reachability precheck")
 	fs.Var(&baselineSpecs, "baseline", "known compliant SSH target to compare scanned hosts against; may be repeated or comma-separated")
 	fs.DurationVar(&timeout, "timeout", 5*time.Second, "per-target timeout")
 	fs.DurationVar(&precheckTimeout, "precheck-timeout", 750*time.Millisecond, "TCP precheck timeout")
@@ -114,6 +137,33 @@ func runScan(args []string) error {
 		return err
 	}
 
+	filters.OS = strings.TrimSpace(filters.OS)
+	if err := filters.validate(); err != nil {
+		return err
+	}
+	if details && (jsonOut || ndjsonOut) {
+		return fmt.Errorf("--details applies to human output only")
+	}
+	if timeout <= 0 || precheckTimeout <= 0 || pingTimeout <= 0 || concurrency <= 0 {
+		return fmt.Errorf("timeouts and concurrency must be positive")
+	}
+	if ping {
+		if err := discovery.CheckSupport(); err != nil {
+			return err
+		}
+		fmt.Fprintln(os.Stderr, "ICMP discovery enabled: hosts that do not reply will not be scanned for SSH and may still be reachable.")
+	}
+	profiles, err := profile.Load(configFile)
+	if err != nil {
+		return err
+	}
+	selectedProfile, ok := profiles[profileName]
+	if !ok {
+		return fmt.Errorf("unknown profile %q", profileName)
+	}
+	if _, err := time.Parse("2006-01-02", evaluationDate); err != nil {
+		return fmt.Errorf("invalid assessment date %q", evaluationDate)
+	}
 	var specs []string
 	specs = append(specs, fs.Args()...)
 	if listFile != "" {
@@ -129,17 +179,13 @@ func runScan(args []string) error {
 	if jsonOut && ndjsonOut {
 		return fmt.Errorf("--json and --ndjson are mutually exclusive")
 	}
-	policy, err := parsePolicy(policyName)
-	if err != nil {
-		return err
-	}
 
 	targets, err := target.Expand(specs, port)
 	if err != nil {
 		return err
 	}
 	baselineList := splitMultiFlag(baselineSpecs)
-	if mismatchOnly && len(baselineList) == 0 {
+	if filters.MismatchOnly && len(baselineList) == 0 {
 		return fmt.Errorf("--mismatch-only requires --baseline")
 	}
 
@@ -153,7 +199,7 @@ func runScan(args []string) error {
 		} else {
 			flag |= os.O_EXCL
 		}
-		outFile, err = os.OpenFile(outputFile, flag, 0o644)
+		outFile, err = os.OpenFile(outputFile, flag, 0o600)
 		if err != nil {
 			return err
 		}
@@ -166,10 +212,10 @@ func runScan(args []string) error {
 
 	ctx := context.Background()
 	precheck := "tcp"
-	if noPrecheck {
+	if !enablePrecheck || noPrecheck {
 		precheck = "none"
 	}
-	opts := scan.Options{Timeout: timeout, Concurrency: concurrency, Precheck: precheck, PrecheckTimeout: precheckTimeout, Policy: policy}
+	opts := scan.Options{Timeout: timeout, Concurrency: concurrency, Precheck: precheck, PrecheckTimeout: precheckTimeout, Ping: ping, PingTimeout: pingTimeout}
 	if len(baselineList) > 0 {
 		baselineTargets, err := target.Expand(baselineList, port)
 		if err != nil {
@@ -201,7 +247,7 @@ func runScan(args []string) error {
 	}
 	if !quiet {
 		fmt.Fprintf(os.Stderr, "Scanning %d target(s) with timeout %s and concurrency %d\n", len(targets), timeout, concurrency)
-		if noPrecheck {
+		if precheck == "none" {
 			fmt.Fprintln(os.Stderr, "TCP precheck is disabled.")
 		} else {
 			fmt.Fprintf(os.Stderr, "TCP precheck is enabled with timeout %s; disable with --no-precheck.\n", precheckTimeout)
@@ -224,46 +270,58 @@ func runScan(args []string) error {
 			fmt.Fprintf(os.Stderr, "[%d/%d] %s %s\n", done, total, status, result.Target)
 		}
 	}
-	if ndjsonOut {
+	var streamErr error
+	shown := 0
+	if !jsonOut {
 		enc := json.NewEncoder(out)
 		opts.OnResult = func(result scan.Result) {
-			if skipResult(result, openOnly, mismatchOnly) {
+			host := makeHost(result, profileName, selectedProfile, evaluationDate)
+			if !filters.matches(host) {
 				return
 			}
-			if err := enc.Encode(result); err != nil {
-				fmt.Fprintf(os.Stderr, "encode result: %v\n", err)
-			}
-		}
-	} else if !jsonOut {
-		opts.OnResult = func(result scan.Result) {
-			if skipResult(result, openOnly, mismatchOnly) {
+			shown++
+			if streamErr != nil {
 				return
 			}
-			printHuman(out, result)
+			if ndjsonOut {
+				streamErr = enc.Encode(host)
+				return
+			}
+			if details {
+				result.Advice = profileAdvice(profileName, selectedProfile, result.Algorithms, evaluationDate)
+				printHuman(out, result)
+				return
+			}
+			streamErr = printCompact(out, host)
 		}
 	}
 	results := scan.Run(ctx, targets, opts)
-
+	if streamErr != nil {
+		return fmt.Errorf("write result: %w", streamErr)
+	}
+	for i := range results {
+		results[i].Advice = profileAdvice(profileName, selectedProfile, results[i].Algorithms, evaluationDate)
+	}
 	if jsonOut {
-		if openOnly {
-			results = filterOpen(results)
+		hosts := make([]report.Host, 0, len(results))
+		for _, result := range results {
+			host := makeHost(result, profileName, selectedProfile, evaluationDate)
+			if filters.matches(host) {
+				hosts = append(hosts, host)
+			}
 		}
-		if mismatchOnly {
-			results = filterMismatches(results)
-		}
+		shown = len(hosts)
+		snapshot := report.Report{SchemaVersion: report.Version, StartedAt: startedAt, CompletedAt: time.Now().UTC(), Profile: profileName, ProfileDefinition: selectedProfile, EvaluationDate: evaluationDate, Hosts: hosts, OutputFilters: filters.names(), Settings: report.Settings{Timeout: timeout.String(), Precheck: precheck, PrecheckTimeout: precheckTimeout.String(), Concurrency: concurrency, Ping: ping, PingTimeout: pingTimeout.String()}}
 		enc := json.NewEncoder(out)
 		enc.SetIndent("", "  ")
-		if err := enc.Encode(results); err != nil {
+		if err := enc.Encode(snapshot); err != nil {
 			return err
 		}
-	} else if ndjsonOut {
-		// Results were streamed through OnResult.
-	} else {
-		// Results were streamed through OnResult.
 	}
 	if !quiet {
-		printSummary(os.Stderr, results)
+		printSummary(os.Stderr, results, shown)
 	}
+
 	if failOnFindings && hasRemoveFindings(results) {
 		return exitError{code: 2}
 	}
@@ -271,16 +329,6 @@ func runScan(args []string) error {
 		return exitError{code: 3}
 	}
 	return nil
-}
-
-func skipResult(result scan.Result, openOnly bool, mismatchOnly bool) bool {
-	if openOnly && result.Status != "open" {
-		return true
-	}
-	if mismatchOnly {
-		return result.Compliance == nil || result.Compliance.Match
-	}
-	return false
 }
 
 func dedupeTargets(targets []target.Target) []target.Target {
@@ -321,15 +369,6 @@ func splitMultiFlag(values []string) []string {
 	return out
 }
 
-func parsePolicy(name string) (advice.Policy, error) {
-	switch advice.Policy(name) {
-	case advice.PolicyBalanced, advice.PolicyModern, advice.PolicyLegacy:
-		return advice.Policy(name), nil
-	default:
-		return "", fmt.Errorf("unknown policy %q", name)
-	}
-}
-
 func hasRemoveFindings(results []scan.Result) bool {
 	for _, result := range results {
 		for _, finding := range result.Advice {
@@ -343,55 +382,49 @@ func hasRemoveFindings(results []scan.Result) bool {
 
 func hasScanErrors(results []scan.Result) bool {
 	for _, result := range results {
-		if result.Error != "" {
+		if result.Error != "" || result.HostKeyError != "" {
 			return true
 		}
 	}
 	return false
 }
 
-func filterOpen(results []scan.Result) []scan.Result {
-	out := results[:0]
-	for _, result := range results {
-		if result.Status == "open" {
-			out = append(out, result)
-		}
-	}
-	return out
-}
-
-func filterMismatches(results []scan.Result) []scan.Result {
-	out := results[:0]
-	for _, result := range results {
-		if result.Compliance != nil && !result.Compliance.Match {
-			out = append(out, result)
-		}
-	}
-	return out
-}
-
-func printSummary(w io.Writer, results []scan.Result) {
+func printSummary(w io.Writer, results []scan.Result, shown int) {
+	withFindings, notAssessed := 0, 0
 	counts := make(map[string]int)
 	for _, result := range results {
+		if result.Status != "open" {
+			notAssessed++
+		}
+		for _, finding := range result.Advice {
+			if severity(finding.Level) >= severity("review") {
+				withFindings++
+				break
+			}
+		}
 		status := result.Status
 		if status == "" {
 			status = "unknown"
 		}
 		counts[status]++
 	}
-	order := []string{"open", "closed", "filtered", "unreachable", "non-ssh", "timeout", "ssh-error", "unknown"}
+	order := []string{"open", "closed", "filtered", "unreachable", "non-ssh", "timeout", "ssh-error", "icmp-no-reply", "icmp-error", "unknown"}
 	fmt.Fprintf(w, "Summary:")
 	for _, status := range order {
 		if counts[status] > 0 {
 			fmt.Fprintf(w, " %s=%d", status, counts[status])
 		}
 	}
-	fmt.Fprintln(w)
+	fmt.Fprintf(w, " findings_hosts=%d not_assessed=%d shown=%d total=%d\n", withFindings, notAssessed, shown, len(results))
 }
 
 func printHuman(w io.Writer, r scan.Result) {
 	fmt.Fprintf(w, "%s [%s]\n", r.Target, r.Status)
 	if r.Error != "" {
+		if r.Banner != "" {
+			fmt.Fprintf(w, "  banner: %s\n", r.Banner)
+			printOSCandidates(w, r.Software.OSCandidates)
+		}
 		fmt.Fprintf(w, "  error: %s\n\n", r.Error)
 		return
 	}
@@ -409,6 +442,7 @@ func printHuman(w io.Writer, r scan.Result) {
 		}
 		fmt.Fprintf(w, " (%s)\n", r.Software.Confidence)
 	}
+	printOSCandidates(w, r.Software.OSCandidates)
 	if r.HASSH.MD5 != "" {
 		fmt.Fprintf(w, "  hassh-server: %s\n", r.HASSH.MD5)
 		fmt.Fprintf(w, "  hassh-string: %s\n", r.HASSH.String)
@@ -434,6 +468,9 @@ func printHuman(w io.Writer, r scan.Result) {
 			fmt.Fprintf(w, "    %s %s %s\n", hk.Type, hk.SHA256, hk.MD5)
 		}
 	}
+	if r.HostKeyError != "" {
+		fmt.Fprintf(w, "  host key unavailable: %s\n", r.HostKeyError)
+	}
 	if len(r.Algorithms.Kex) > 0 {
 		fmt.Fprintln(w, "  algorithms:")
 		printList(w, "kex", r.Algorithms.Kex)
@@ -453,6 +490,16 @@ func printHuman(w io.Writer, r scan.Result) {
 	fmt.Fprintln(w)
 }
 
+func printOSCandidates(w io.Writer, candidates []bannerdb.OSCandidate) {
+	if len(candidates) == 0 {
+		return
+	}
+	fmt.Fprintln(w, "  possible OS releases (banner-based guesses):")
+	for _, candidate := range candidates {
+		fmt.Fprintf(w, "    %s (%s; %s)\n", candidate.OS, candidate.Match, candidate.Source)
+	}
+}
+
 func printList(w io.Writer, label string, values []string) {
 	if len(values) == 0 {
 		return
@@ -461,10 +508,12 @@ func printList(w io.Writer, label string, values []string) {
 }
 
 func usage() {
-	fmt.Println(`sshmack 1.0.0
+	fmt.Println(`sshmack
 
 Usage:
   sshmack scan [options] <host|host:port|cidr|range> [...]
+  sshmack diff <old.json> <new.json>
+  sshmack fleet [options] <scan.json>
   sshmack version
 
 Examples:
@@ -480,10 +529,20 @@ Options:
   --timeout           per-target timeout, for example 5s
   --precheck-timeout  TCP precheck timeout, for example 750ms
   --concurrency       parallel scans
-  --no-precheck       disable default TCP reachability precheck
-  --policy            advice policy: balanced, modern, or legacy
+  --ping              scan SSH only on hosts responding to IPv4 ICMP echo (Linux)
+  --ping-timeout      ICMP echo timeout
+  --precheck          enable TCP reachability precheck
+  --profile           assessment profile
+  --config            optional JSON profile configuration
+  --as-of             assessment date (YYYY-MM-DD)
   --baseline          known compliant SSH target; may be repeated or comma-separated
-  --open-only         write only open targets to result output
+  --open-only         show only scanned SSH services
+  --findings-only     show only hosts with findings at --min-level
+  --min-level         minimum finding level: info, review, remove
+  --errors-only       show incomplete scans and host key errors
+  --os                match possible OS name
+  --pq                filter advertised PQ support: all, yes, no, unknown
+  --details           show detailed human output
   --mismatch-only     write only targets that do not match the baseline
   --fail-on-findings  exit 2 when remove-level findings are found
   --fail-on-errors    exit 3 when scan errors are found
@@ -493,4 +552,57 @@ Options:
   --force             overwrite output file if it exists
   -v, --verbose       show per-target scan phases on stderr
   --quiet             disable progress output on stderr`)
+}
+
+func runDiff(args []string) error {
+	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
+	jsonOutput := fs.Bool("json", false, "emit JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if len(fs.Args()) != 2 {
+		return fmt.Errorf("usage: sshmack diff [--json] old.json new.json")
+	}
+	before, err := report.Read(fs.Args()[0])
+	if err != nil {
+		return err
+	}
+	after, err := report.Read(fs.Args()[1])
+	if err != nil {
+		return err
+	}
+	delta := report.Compare(before, after)
+	if *jsonOutput {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(delta)
+	}
+	if len(delta.Changes) == 0 {
+		fmt.Println("No comparable changes detected.")
+		return nil
+	}
+	for _, change := range delta.Changes {
+		fmt.Printf("%s  %s  %s\n", change.Target, change.Kind, change.Field)
+		if change.Before != nil {
+			b, _ := json.Marshal(change.Before)
+			fmt.Printf("  before: %s\n", b)
+		}
+		if change.After != nil {
+			b, _ := json.Marshal(change.After)
+			fmt.Printf("  after:  %s\n", b)
+		}
+	}
+	return nil
+}
+
+func profileAdvice(name string, p profile.Profile, algorithms sshprobe.Algorithms, date string) []advice.Finding {
+	var out []advice.Finding
+	for _, f := range profile.Evaluate(name, p, algorithms, date) {
+		out = append(out, advice.Finding{Level: f.Level, Category: f.Category, Message: f.Algorithm + ": " + f.Message})
+	}
+	return out
+}
+func makeHost(result scan.Result, name string, p profile.Profile, date string) report.Host {
+	result.Advice = nil
+	return report.Host{Result: result, Findings: profile.Evaluate(name, p, result.Algorithms, date), PQKex: report.PQAlgorithms(result.Algorithms.Kex), Unclassified: profile.UnclassifiedAlgorithms(p, result.Algorithms, date)}
 }

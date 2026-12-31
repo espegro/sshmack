@@ -24,19 +24,27 @@ func Probe(ctx context.Context, address string, timeout time.Duration) (Result, 
 
 func ProbeWithProgress(ctx context.Context, address string, timeout time.Duration, phase func(string)) (Result, error) {
 	var result Result
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 
 	reportPhase(phase, "banner-kex")
 	banner, algos, err := probeKexInit(ctx, address, timeout)
-	if err != nil {
-		return result, err
-	}
 	result.Banner = banner
 	result.Algorithms = algos
+	if err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		return result, err
+	}
 
 	reportPhase(phase, "hostkey")
-	hostKeys := probeHostKey(address, timeout)
+	hostKeys, hostKeyErr := probeHostKey(ctx, address, timeout)
 	if len(hostKeys) > 0 {
 		result.HostKeys = hostKeys
+	}
+	if hostKeyErr != nil {
+		result.HostKeyError = hostKeyErr.Error()
 	}
 	return result, nil
 }
@@ -54,7 +62,15 @@ func probeKexInit(ctx context.Context, address string, timeout time.Duration) (s
 		return "", Algorithms{}, err
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(timeout))
+	deadline := time.Now().Add(timeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	if err := conn.SetDeadline(deadline); err != nil {
+		return "", Algorithms{}, err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 
 	reader := bufio.NewReader(conn)
 	banner, err := readSSHBanner(reader)
@@ -158,7 +174,7 @@ func readNameList(r *bytes.Reader) ([]string, error) {
 	return strings.Split(string(buf), ","), nil
 }
 
-func probeHostKey(address string, timeout time.Duration) []HostKey {
+func probeHostKey(ctx context.Context, address string, timeout time.Duration) ([]HostKey, error) {
 	var keys []HostKey
 	callback := func(_ string, _ net.Addr, key ssh.PublicKey) error {
 		keys = append(keys, HostKey{
@@ -175,11 +191,32 @@ func probeHostKey(address string, timeout time.Duration) []HostKey {
 		Timeout:         timeout,
 		ClientVersion:   clientBanner,
 	}
-	client, err := ssh.Dial("tcp", address, cfg)
-	if err == nil {
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(ctx, "tcp", address)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	deadline := time.Now().Add(timeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	if err := conn.SetDeadline(deadline); err != nil {
+		return nil, err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	client, _, _, err := ssh.NewClientConn(conn, address, cfg)
+	if client != nil {
 		_ = client.Close()
 	}
-	return dedupeKeys(keys)
+	if len(keys) > 0 {
+		return dedupeKeys(keys), nil
+	}
+	if err == nil {
+		err = fmt.Errorf("server did not provide a host key")
+	}
+	return nil, err
 }
 
 func fingerprintMD5(key ssh.PublicKey) string {

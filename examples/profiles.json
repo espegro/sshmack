@@ -1,0 +1,23 @@
+{
+  "profiles": {
+    "site": {
+      "description": "Example site-specific SSH policy",
+      "rules": [
+        {
+          "category": "kex",
+          "algorithm": "diffie-hellman-group1-sha1",
+          "level": "remove",
+          "message": "Remove this legacy key exchange",
+          "source": "Internal policy"
+        },
+        {
+          "category": "hostkey",
+          "algorithm": "ssh-ed25519",
+          "level": "review",
+          "message": "Plan transition of this host key",
+          "from": "2027-01-01"
+        }
+      ]
+    }
+  }
+}

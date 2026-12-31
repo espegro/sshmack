@@ -1,187 +1,355 @@
-# sshmack User Guide
+# sshmack user guide
 
-## Purpose
+`sshmack` inventories SSH services and evaluates the algorithms they advertise. It is intended for administrators who need to find SSH services, identify configurations that need review, and compare scans over time. It does not require credentials or execute commands on scanned hosts.
 
-`sshmack` helps operators inspect SSH services at scale. It is designed for inventory, configuration drift detection, and basic SSH algorithm hygiene checks. It does not attempt authentication and does not run commands on remote systems.
+The scanner observes network responses; it cannot prove a host's operating system, patch level, or regulatory compliance. In particular, the built-in profiles do not cover every SSH algorithm. A scan with no findings is not necessarily safe or compliant.
 
-## Scan Targets
+## Contents
 
-Accepted target forms:
+- [Install and build](#install-and-build)
+- [A first fleet scan](#a-first-fleet-scan)
+- [Targets and scan settings](#targets-and-scan-settings)
+- [Output formats and filters](#output-formats-and-filters)
+- [Understand a result](#understand-a-result)
+- [Fleet reports](#fleet-reports)
+- [Compare scans](#compare-scans)
+- [Baseline comparison](#baseline-comparison)
+- [Profiles and custom rules](#profiles-and-custom-rules)
+- [Automation and exit codes](#automation-and-exit-codes)
+- [Troubleshooting and limitations](#troubleshooting-and-limitations)
 
-```bash
-./sshmack scan host.example
-./sshmack scan host.example:2222
-./sshmack scan 192.168.1.0/24
-./sshmack scan 192.168.1.10-192.168.1.50
-./sshmack scan -f targets.txt
-```
+## Install and build
 
-Target files contain one target per line. Empty lines and lines beginning with `#` are ignored.
+Use Go 1.24 or newer. Building may require network access to download Go modules if they are not already cached. The resulting CLI is a single binary; normal scanning does not require credentials, a configuration file, or a cloud service. Hostnames still require whatever DNS resolution your environment uses.
 
-IPv4 CIDR and IPv4 ranges are expanded locally. IPv6 single-host targets are supported by the Go network stack, but IPv6 CIDR/range expansion is not currently implemented.
-
-## Scan Flow
-
-For each target, `sshmack` can perform:
-
-1. TCP precheck to identify closed or filtered targets quickly.
-2. SSH banner read and KEXINIT parsing.
-3. Host key handshake and fingerprint calculation.
-4. Banner database match.
-5. HASSH server fingerprint calculation.
-6. Algorithm advice and optional baseline comparison.
-
-TCP precheck is enabled by default. Disable it when troubleshooting:
-
-```bash
-./sshmack scan --no-precheck host.example
-```
-
-Verbose mode shows scan phases:
-
-```bash
-./sshmack scan -v host.example
-```
-
-## Performance Tuning
-
-Default values are conservative:
-
-```text
---timeout 5s
---precheck-timeout 750ms
---concurrency 32
-```
-
-For a local `/24`, this is usually faster:
-
-```bash
-./sshmack scan --timeout 1s --precheck-timeout 250ms --concurrency 128 192.168.1.0/24
-```
-
-The final few targets in a range may appear slower because filtered hosts and slow SSH daemons consume the full timeout.
-
-## Output Formats
-
-Human output is the default:
-
-```bash
-./sshmack scan host.example
-```
-
-JSON emits one complete array after the scan finishes:
-
-```bash
-./sshmack scan --json host.example
-```
-
-NDJSON emits one JSON object per line as each target completes:
-
-```bash
-./sshmack scan --ndjson 192.168.1.0/24
-```
-
-Use `--ndjson` for large ranges and automation pipelines.
-
-Output files are created with `-o`. Existing files are protected by default:
-
-```bash
-./sshmack scan --ndjson -o results.ndjson 192.168.1.0/24
-./sshmack scan --ndjson -o results.ndjson --force 192.168.1.0/24
-```
-
-## Status Values
-
-Each result has a `status`:
-
-- `open`: SSH probing succeeded.
-- `closed`: TCP connection was refused.
-- `filtered`: TCP connection timed out or was blocked.
-- `unreachable`: network or host route failed.
-- `non-ssh`: a service answered but did not behave like SSH.
-- `timeout`: SSH probing timed out.
-- `ssh-error`: SSH probing failed for another reason.
-
-## Baseline Compliance
-
-Use a baseline when you have one or more known compliant systems:
-
-```bash
-./sshmack scan --baseline rhel9.example 10.0.0.0/24
-```
-
-For multiple approved variants:
-
-```bash
-./sshmack scan \
-  --baseline rhel8.example \
-  --baseline rhel9.example \
-  --baseline rhel10.example \
-  --mismatch-only \
-  --ndjson \
-  -o mismatches.ndjson \
-  10.0.0.0/24
-```
-
-A target matches if its SSH algorithm lists are identical to any baseline, including order. Mismatch results report the closest baseline and categories that differ, such as `kex`, `server_host_key`, or `macs_server_client`.
-
-## Advice Policies
-
-`--policy balanced` is the default. It flags clearly weak algorithms and recommends modern alternatives.
-
-`--policy modern` is stricter and treats SHA-1 MACs as remove-level findings.
-
-`--policy legacy` is quieter and avoids add-preferred recommendations for environments where old hosts are expected.
-
-```bash
-./sshmack scan --policy modern host.example
-```
-
-## Automation
-
-For CI or scheduled scans:
-
-```bash
-./sshmack scan \
-  --baseline rhel9.example \
-  --mismatch-only \
-  --ndjson \
-  --fail-on-findings \
-  --fail-on-errors \
-  -o mismatches.ndjson \
-  10.0.0.0/24
-```
-
-Exit codes:
-
-- `0`: command completed without requested failure condition.
-- `1`: argument, runtime, or output-file error.
-- `2`: remove-level finding present when `--fail-on-findings` is set.
-- `3`: scan error present when `--fail-on-errors` is set.
-
-## RHEL8 Build Notes
-
-The repository targets Go `1.24.0` because the current `golang.org/x/crypto` dependency requires it. On RHEL8, use Red Hat Go Toolset, an approved internal Go distribution, or an upstream Go tarball that provides Go 1.24 or newer.
-
-Build a static Linux binary:
-
-```bash
-make build
-file sshmack
+```sh
+git clone <repository-url>
+cd sshmack
+go build -o sshmack ./cmd/sshmack
 ./sshmack version
 ```
 
-The build uses `CGO_ENABLED=0`, so the resulting binary does not depend on the RHEL8 system C library.
+Replace `<repository-url>` with the URL of your copy of this repository. To run the tests:
 
-The RHEL8-compatible container build has been verified with:
-
-```bash
-make rhel8-container
+```sh
+go test ./...
 ```
 
-## Limitations
+Some tests use local TCP listeners and therefore require permission to create loopback sockets. The Linux ICMP loopback test is skipped if the environment does not permit a ping socket. No external hosts are required for the tests.
 
-- IPv6 CIDR/range expansion is not implemented.
-- ICMP discovery is not used by default because raw ICMP usually requires elevated privileges.
-- Host key collection records the key selected by the SSH handshake, not every host key type the server can offer.
-- The Nmap-derived banner database is useful for identification, but banner strings are self-reported by the server and should not be treated as proof of operating system or patch level.
+`make build` is also available. It first regenerates the embedded Nmap-derived banner snapshot, then builds a Linux binary with `CGO_ENABLED=0`. See [NOTICE.md](../NOTICE.md) for the origins and licensing of embedded banner data.
+
+## A first fleet scan
+
+The following example scans an IPv4 `/24`, saves an **unfiltered JSON snapshot**, and generates an offline fleet report:
+
+```sh
+./sshmack scan --json --profile balanced -o scan-1.json 192.168.1.0/24
+./sshmack fleet scan-1.json
+```
+
+Replace the example subnet with the intended network. The scan output goes into `scan-1.json`; progress and the scan summary go to stderr. The fleet report groups findings and unclassified advertised names by algorithm and lists affected hosts. It also reports statuses, host key errors, and observed PQ hybrid key exchanges.
+
+After changes or at a later date, scan the same targets again:
+
+```sh
+./sshmack scan --json --profile balanced -o scan-2.json 192.168.1.0/24
+./sshmack diff scan-1.json scan-2.json
+```
+
+Keep snapshots unfiltered when possible. That preserves the broadest record of what was scanned and makes changes easier to interpret. Output filters are useful for separate interactive scans, but filtered snapshots contain only the hosts that passed the filter.
+
+**Command-line flags must precede positional targets or file arguments.** For example, use `sshmack scan --json host`, not `sshmack scan host --json`.
+
+## Targets and scan settings
+
+### Target forms
+
+```sh
+./sshmack scan host.example
+./sshmack scan host.example:2222
+./sshmack scan -p 2222 host.example
+./sshmack scan 192.168.1.0/24
+./sshmack scan 192.168.1.10-192.168.1.50
+./sshmack scan '[2001:db8::1]:22'
+./sshmack scan -f targets.txt
+./sshmack scan -f targets.txt extra-host.example
+```
+
+The default port is 22. A target file contains one target per line; empty lines and lines beginning with `#` are ignored. For example:
+
+```text
+# Web and database servers
+web.example:22
+db.example:2222
+192.168.20.0/24
+```
+
+IPv4 CIDRs and inclusive IPv4 ranges are expanded locally. For a CIDR with more than two addresses, the first and last addresses are excluded; `/31` and `/32` retain all addresses. Expansion is limited to 65,536 targets. Individual IPv6 addresses are supported, but IPv6 ranges and CIDR expansion are not.
+
+### Timeouts and concurrency
+
+```sh
+./sshmack scan --timeout 3s --concurrency 64 192.168.1.0/24
+```
+
+The defaults are a five-second per-target timeout and 32 concurrent scans. `--timeout` bounds the work on each target, including name resolution, connections, optional discovery, and SSH probing. Slow or filtered hosts may finish after faster hosts; results are emitted in completion order, not IP order.
+
+A TCP precheck is optional and disabled by default:
+
+```sh
+./sshmack scan --precheck --precheck-timeout 500ms 192.168.1.0/24
+```
+
+It makes an additional TCP connection before the SSH probe. That can be useful when experimenting with timeout settings, but it also increases the number of connections to the target. `--no-precheck` disables it.
+
+### Optional ping discovery
+
+On Linux, `--ping` sends an IPv4 ICMP echo request before the SSH probe:
+
+```sh
+./sshmack scan --ping --ping-timeout 500ms 192.168.1.0/24
+```
+
+A host that does not answer is recorded as `icmp-no-reply` and is **not** SSH-scanned. It may still be reachable: ICMP can be blocked while SSH is open. For the most complete SSH inventory, scan without `--ping`.
+
+The implementation uses Linux ICMP datagram sockets rather than an external `ping` program. The process must be allowed to create such sockets; if not, the command reports an error before scanning. Ping discovery supports IPv4 only. With a hostname that resolves to multiple IPv4 addresses, ping checks the first resolved address, which may differ from the one subsequently used for SSH. The ping timeout is part of the overall per-target timeout.
+
+## Output formats and filters
+
+### Human output
+
+By default, stdout receives one compact line per target. A line includes status, an OS guess if available, finding counts, and recognized advertised PQ support. For the full per-host output, including algorithms, findings, banner and any retrieved host key:
+
+```sh
+./sshmack scan --details host.example
+```
+
+The default progress and summary go to stderr. `--quiet` suppresses progress and the summary. Use `--verbose` to print scan phases to stderr; it is separate from `--details`.
+
+### JSON snapshot
+
+`--json` emits one versioned JSON document. It is the input format for `fleet` and `diff`:
+
+```sh
+./sshmack scan --json -o scan.json 192.168.1.0/24
+./sshmack scan --json host.example | jq '.hosts[0]'
+```
+
+`jq` is optional and is not required by sshmack. Without `-o`, JSON goes to stdout. `-o` creates a new file with mode `0600` and refuses to overwrite an existing file unless `--force` is supplied:
+
+```sh
+./sshmack scan --json --force -o scan.json 192.168.1.0/24
+```
+
+The snapshot records the schema version, scan timestamps and settings, assessment date, profile definition, any output filters, and host records. Settings and the profile are saved so that the context of an assessment can be inspected later.
+
+### NDJSON
+
+`--ndjson` emits one JSON object per selected target as results complete:
+
+```sh
+./sshmack scan --ndjson 192.168.1.0/24 | jq -c 'select(.status == "open")'
+./sshmack scan --ndjson -o hosts.ndjson 192.168.1.0/24
+```
+
+NDJSON is useful for processing results as they arrive. It is not a snapshot accepted by `fleet` or `diff`. The scanner currently retains results in memory even when streaming NDJSON, so this mode does not provide constant-memory scanning. `--json` and `--ndjson` are mutually exclusive.
+
+### Filters
+
+Filters combine with AND and apply to human, JSON, and NDJSON results. They select host records; they do not change which hosts are scanned. The summary on stderr still counts the full scan.
+
+| Option | Host records selected |
+| --- | --- |
+| `--open-only` | SSH services for which the algorithm probe succeeded. |
+| `--findings-only` | Hosts with a finding at or above `--min-level`. |
+| `--min-level info\|review\|remove` | Threshold for `--findings-only`; default `review`. Lower-level findings remain in a selected host's record. |
+| `--errors-only` | Incomplete scans and host key collection errors. Closed ports are excluded. |
+| `--os TEXT` | Case-insensitive substring match against the OS guess or any OS candidate. |
+| `--pq yes\|no\|unknown` | Recognized PQ hybrid KEX advertised, none recognized in a successful probe, or algorithms not observed. |
+| `--mismatch-only` | Targets that do not match an explicitly configured baseline. |
+
+Examples:
+
+```sh
+./sshmack scan --findings-only --min-level remove 192.168.1.0/24
+./sshmack scan --errors-only 192.168.1.0/24
+./sshmack scan --open-only --os ubuntu 192.168.1.0/24
+./sshmack scan --open-only --pq no 192.168.1.0/24
+./sshmack scan --ndjson --findings-only --min-level review 192.168.1.0/24
+```
+
+`--pq no` means no *recognized* hybrid PQ algorithm was advertised in a successful probe. It does not prove that all PQ support is absent. `--pq unknown` includes targets whose algorithms were not observed. Profile coverage and the built-in PQ name list are incomplete.
+
+## Understand a result
+
+### Status and incomplete observations
+
+| Status | Meaning |
+| --- | --- |
+| `open` | SSH banner and algorithm probing succeeded. Host key collection can still fail separately. |
+| `closed` | The connection was refused. |
+| `filtered` | The optional TCP precheck timed out or failed in a way classified as filtered. |
+| `unreachable` | A network or host route error was reported. |
+| `non-ssh` | The response did not match an expected SSH banner or KEXINIT. |
+| `timeout` | The SSH probe timed out. |
+| `ssh-error` | Another SSH probe error occurred. |
+| `icmp-no-reply` | Optional ping received no response; SSH was not checked. |
+| `icmp-error` | Optional ping discovery failed. |
+
+Error classification reflects the information available to the scanner and is not proof of a firewall rule or host state. A server may disconnect after sending a banner; when available, that banner is preserved in the result. `host_key_error` records a separate failure to retrieve a host key after algorithm probing.
+
+### Algorithms, findings, and PQ
+
+The `algorithms` object contains the server's advertised SSH KEX, host-key, encryption, MAC, and compression lists. Cipher, MAC, and compression lists are directional. An advertised algorithm is not necessarily one that a real client will negotiate.
+
+`findings` are produced by the selected profile and may have levels `info`, `review`, or `remove`. Read the message and source before making changes, and check client compatibility. `unclassified` contains advertised category/name pairs without an active rule in that profile; it can include SSH extension names as well as algorithm names. It does not mean that a name is unsafe, and an empty finding list does not mean that the host is compliant.
+
+`advertised_pq_hybrid_kex` lists recognized advertised hybrid PQ key exchanges. It records advertisement, not a successful PQ negotiation. The SSH library can use `mlkem768x25519-sha256` when collecting a host key; other combinations depend on library support. Incompatible client and server algorithm lists can prevent host key collection even if a banner and KEXINIT were received.
+
+### Host keys and fingerprints
+
+When a handshake reaches a host key, `host_keys` records its type and SHA256 and legacy MD5 fingerprints. Only the key selected for that handshake is collected, not every key type the server offers. A missing key does not establish that the server has no key. A different selected key across scans can have causes other than a key replacement.
+
+`hassh_server` is a fingerprint derived from advertised algorithm lists. Use it to group similar observations, not as a host identity or proof of security.
+
+### OS guesses
+
+`software` contains the matched SSH product and any OS guess. `software.os_candidates` can contain possible OS releases derived from default banners. Candidate `match` values distinguish `exact` banner matches from the less specific `package-build` match. More than one release can share a banner; all matching candidates are retained.
+
+These are best guesses based on self-reported banners and embedded datasets. Customized banners, package updates, reused packages, and incomplete or stale datasets can make the guess inaccurate. Use your inventory or authenticated configuration management to verify an OS and patch level.
+
+To inspect candidates from a snapshot:
+
+```sh
+jq '.hosts[] | select(.software.os_candidates != null) | {target, banner, software}' scan.json
+```
+
+## Fleet reports
+
+Generate a report without scanning the network again:
+
+```sh
+./sshmack fleet scan.json
+./sshmack fleet --min-level info scan.json
+./sshmack fleet --json scan.json > fleet.json
+```
+
+`fleet` reads a JSON snapshot, groups findings and unclassified names, and lists affected targets. The default finding threshold is `review`; `--min-level info` includes informational findings. It also reports target status counts, host key errors, and PQ groups:
+
+- `advertised`: at least one recognized hybrid PQ KEX was advertised.
+- `none_recognized`: SSH algorithms were observed, but none matched the built-in PQ list.
+- `unknown`: SSH algorithms were not observed.
+
+The report uses the findings saved in the snapshot; it does **not** reevaluate the observations with a newer profile. It warns when the snapshot records output filters, because its totals then cover only included hosts. Older snapshots might not record whether they were filtered. A missing finding does not establish compliance.
+
+## Compare scans
+
+```sh
+./sshmack diff scan-1.json scan-2.json
+./sshmack diff --json scan-1.json scan-2.json > changes.json
+```
+
+`diff` compares target presence, status, available banners, algorithm lists, available selected host keys, and findings. Algorithm lists are compared including order. A profile, profile definition, or assessment-date change appears as an `assessment_context` change. A change in findings can therefore reflect a changed assessment as well as a changed server.
+
+A target absent from a later snapshot is reported as `absent_from_scan`; it is not proof that the host was removed from the network. If the later snapshot was filtered, the corresponding result is `not_in_current_report`. If the earlier snapshot was filtered, a newly visible target can be `not_in_previous_report` rather than `added`. When a host key is available in only one scan, the difference is `unknown`, not a confirmed removal.
+
+## Baseline comparison
+
+A baseline is a known target whose advertised algorithm lists are captured before the scan. A target matches if its lists match **any** baseline exactly, including order:
+
+```sh
+./sshmack scan --baseline reference.example 192.168.1.0/24
+./sshmack scan --baseline rhel9.example --baseline rhel10.example \
+  --mismatch-only --json -o mismatches.json 192.168.1.0/24
+```
+
+`--baseline` may be repeated or contain comma-separated targets. A baseline must be reachable and successfully probed before the scan can proceed. `--mismatch-only` requires at least one baseline. It filters the output, so a saved mismatch-only snapshot is not a complete fleet inventory. A matching baseline shows configuration similarity; it does not establish security or compliance.
+
+## Profiles and custom rules
+
+### Built-in profiles
+
+- `balanced` is the default. It contains selected practical legacy-algorithm checks and recognizes some common names. Coverage is incomplete.
+- `nist` contains selected date-sensitive indicators based on the [NIST transition timeline](https://csrc.nist.gov/projects/crypto-transitions/timelines). It is not a complete NIST or FIPS compliance assessment.
+
+```sh
+./sshmack scan --profile nist host.example
+./sshmack scan --profile nist --as-of 2028-01-01 host.example
+```
+
+The assessment date defaults to the current UTC date. `--as-of` evaluates the rules present in the chosen profile for that date; it does not reconstruct historical versions of NIST policy. The NIST profile's source guidance and applicability can change, and an advertised algorithm alone does not establish how an implementation is validated.
+
+### A custom JSON profile
+
+Copy [examples/profiles.json](../examples/profiles.json) or create a file such as:
+
+```json
+{
+  "profiles": {
+    "site": {
+      "description": "Example local SSH policy",
+      "rules": [
+        {
+          "category": "kex",
+          "algorithm": "diffie-hellman-group1-sha1",
+          "level": "remove",
+          "message": "Plan removal after checking client compatibility",
+          "source": "Internal policy"
+        },
+        {
+          "category": "hostkey",
+          "algorithm": "ssh-ed25519",
+          "level": "review",
+          "message": "Review the host key transition plan",
+          "from": "2027-01-01"
+        }
+      ]
+    }
+  }
+}
+```
+
+Use it with:
+
+```sh
+./sshmack scan --config profiles.json --profile site --json -o site-scan.json host.example
+```
+
+The `profiles` object maps profile names to definitions. A custom profile with the same name as a built-in profile **replaces** it; it does not extend the built-in rules. Each rule matches an exact advertised name and has:
+
+- `category`: `kex`, `hostkey`, `cipher`, `mac`, or `compression`.
+- `algorithm`: the exact advertised SSH name.
+- `level`: `recognized`, `info`, `review`, or `remove`.
+- `message`: a required explanation; `source` is optional.
+- `from` and `until`: optional inclusive dates in `YYYY-MM-DD` format.
+
+`recognized` marks an advertised name as covered by the profile without producing a finding. It is not by itself a security or compliance guarantee. Rules with different date ranges can express a change over time. Invalid categories, levels, and dates are rejected before scanning. Client-to-server and server-to-client cipher, MAC, and compression lists are evaluated together by category; findings do not identify the direction.
+
+## Automation and exit codes
+
+```sh
+./sshmack scan --json --fail-on-findings --fail-on-errors \
+  -o scan.json 192.168.1.0/24
+```
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Command completed without a requested failure condition. |
+| `1` | Argument, runtime, or output error. |
+| `2` | At least one `remove` finding and `--fail-on-findings` was set. |
+| `3` | At least one scan or host key error and `--fail-on-errors` was set. |
+
+If both requested failure conditions occur, code `2` takes precedence. Exit flags evaluate all scanned targets, including those hidden by output filters. A refused TCP connection has an error in the result and therefore counts with `--fail-on-errors`; this differs from `--errors-only`, which excludes closed ports from displayed records.
+
+`-o` prevents accidental overwrite by default. Shell redirection such as `> fleet.json` is handled by the shell and does not have that protection. Treat target lists, banners, fingerprints, snapshots, and reports as sensitive operational data.
+
+## Troubleshooting and limitations
+
+- **A scan seems stuck near the end:** results finish out of order and a few slow targets can take the configured timeout. Try `--verbose` and a shorter `--timeout` to see which phase is active.
+- **A host answers SSH but is missing with `--ping`:** it may block ICMP. Repeat the scan without `--ping`.
+- **`host_key_error` is present:** the SSH algorithm probe may have succeeded even though the subsequent handshake failed. The server and scanner might not share a supported handshake algorithm, or the target might have disconnected or timed out. The key is unknown, not confirmed missing.
+- **No OS or several OS candidates:** banners are not a reliable OS inventory. Confirm via an authoritative inventory or authenticated tooling.
+- **No findings:** the profile may not cover all advertised names. Inspect `unclassified`, and remember that profile findings are not a complete security assessment.
+- **A report has fewer hosts than expected:** check `output_filters`, target input, and ping settings. A filtered snapshot is not a full inventory.
+- **A report is too large:** NDJSON streams output but results are still retained in memory. Target expansion is capped at 65,536 addresses.
